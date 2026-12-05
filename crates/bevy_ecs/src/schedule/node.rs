@@ -600,7 +600,7 @@ impl Systems {
         ignored_ambiguities: &BTreeSet<ComponentId>,
     ) -> ConflictingSystems {
         let mut conflicting_systems: Vec<(_, _, Box<[_]>)> = Vec::new();
-        for &(a, b) in flat_dependency_analysis.disconnected() {
+        for (a, b) in flat_dependency_analysis.disconnected() {
             if flat_ambiguous_with.contains_edge(a, b)
                 || ambiguous_with_all.contains(&NodeId::System(a))
                 || ambiguous_with_all.contains(&NodeId::System(b))

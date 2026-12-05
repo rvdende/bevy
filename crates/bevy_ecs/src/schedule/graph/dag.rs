@@ -255,8 +255,8 @@ pub struct DagAnalysis<N: GraphNodeId, S: BuildHasher = FixedHasher> {
     reachable: FixedBitSet,
     /// Pairs of nodes that have a path connecting them.
     connected: HashSet<(N, N), S>,
-    /// Pairs of nodes that don't have a path connecting them.
-    disconnected: Vec<(N, N)>,
+    /// The nodes in topological order: the rows and columns of `reachable`.
+    topological_order: Vec<N>,
     /// Edges that are redundant because a longer path exists.
     transitive_edges: Vec<(N, N)>,
     /// Variant of the graph with no transitive edges.
@@ -303,7 +303,6 @@ impl<N: GraphNodeId, S: BuildHasher> DagAnalysis<N, S> {
 
         let mut reachable = FixedBitSet::with_capacity(n * n);
         let mut connected = HashSet::default();
-        let mut disconnected = Vec::default();
         let mut transitive_edges = Vec::default();
         let mut transitive_reduction = DiGraph::with_capacity(topsorted.node_count(), 0);
         let mut transitive_closure = DiGraph::with_capacity(topsorted.node_count(), 0);
@@ -350,16 +349,14 @@ impl<N: GraphNodeId, S: BuildHasher> DagAnalysis<N, S> {
             visited.clear();
         }
 
-        // partition pairs of nodes into "connected by path" and "not connected by path"
+        // collect the pairs of nodes "connected by path"; the pairs "not connected by path",
+        // of which there are about n² / 2, are read from `reachable` by `disconnected`
         for i in 0..(n - 1) {
             // reachable is upper triangular because the nodes were topsorted
             for index in index(i, i + 1, n)..=index(i, n - 1, n) {
-                let (a, b) = row_col(index, n);
-                let pair = (topological_order[a], topological_order[b]);
                 if reachable[index] {
-                    connected.insert(pair);
-                } else {
-                    disconnected.push(pair);
+                    let (a, b) = row_col(index, n);
+                    connected.insert((topological_order[a], topological_order[b]));
                 }
             }
         }
@@ -372,7 +369,7 @@ impl<N: GraphNodeId, S: BuildHasher> DagAnalysis<N, S> {
         DagAnalysis {
             reachable,
             connected,
-            disconnected,
+            topological_order: topological_order.to_vec(),
             transitive_edges,
             transitive_reduction,
             transitive_closure,
@@ -389,9 +386,20 @@ impl<N: GraphNodeId, S: BuildHasher> DagAnalysis<N, S> {
         &self.connected
     }
 
-    /// Returns the list of node pairs that are not connected by a path.
-    pub fn disconnected(&self) -> &[(N, N)] {
-        &self.disconnected
+    /// Returns the node pairs that are not connected by a path, each once, with the node that
+    /// comes first in topological order first.
+    ///
+    /// The pairs are read from the reachability matrix as they are asked for: a graph of `n`
+    /// nodes has about `n² / 2` of them, too many to keep as a list.
+    pub fn disconnected(&self) -> impl Iterator<Item = (N, N)> + '_ {
+        let order = &self.topological_order;
+        let n = order.len();
+        (0..n).flat_map(move |a| {
+            // reachable is upper triangular because the nodes were topsorted
+            ((a + 1)..n)
+                .filter(move |&b| !self.reachable[index(a, b, n)])
+                .map(move |b| (order[a], order[b]))
+        })
     }
 
     /// Returns the list of redundant edges because a longer path exists.
@@ -481,7 +489,7 @@ impl<N: GraphNodeId, S: BuildHasher + Default> Default for DagAnalysis<N, S> {
         Self {
             reachable: Default::default(),
             connected: Default::default(),
-            disconnected: Default::default(),
+            topological_order: Default::default(),
             transitive_edges: Default::default(),
             transitive_reduction: Default::default(),
             transitive_closure: Default::default(),
@@ -494,7 +502,7 @@ impl<N: GraphNodeId, S: BuildHasher> Debug for DagAnalysis<N, S> {
         f.debug_struct("DagAnalysis")
             .field("reachable", &self.reachable)
             .field("connected", &self.connected)
-            .field("disconnected", &self.disconnected)
+            .field("topological_order", &self.topological_order)
             .field("transitive_edges", &self.transitive_edges)
             .field("transitive_reduction", &self.transitive_reduction)
             .field("transitive_closure", &self.transitive_closure)
@@ -728,7 +736,9 @@ pub struct DagOverlappingGroupError<K>(pub K, pub K);
 mod tests {
     use core::ops::DerefMut;
 
-    use crate::schedule::graph::{index, Dag, Direction, GraphNodeId, UnGraph};
+    use alloc::vec::Vec;
+
+    use crate::schedule::graph::{index, Dag, DagAnalysis, Direction, GraphNodeId, UnGraph};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
     struct TestNode(u32);
@@ -800,15 +810,7 @@ mod tests {
         assert!(analysis1.connected().contains(&(TestNode(2), TestNode(3))));
         assert!(analysis1.connected().contains(&(TestNode(1), TestNode(3))));
 
-        assert!(!analysis1
-            .disconnected()
-            .contains(&(TestNode(2), TestNode(1))));
-        assert!(!analysis1
-            .disconnected()
-            .contains(&(TestNode(3), TestNode(2))));
-        assert!(!analysis1
-            .disconnected()
-            .contains(&(TestNode(3), TestNode(1))));
+        assert_eq!(analysis1.disconnected().count(), 0);
 
         assert!(analysis1
             .transitive_edges()
@@ -834,6 +836,36 @@ mod tests {
         dag1.remove_redundant_edges(&analysis1);
         let analysis1 = dag1.analyze().unwrap();
         assert!(analysis1.check_for_redundant_edges().is_ok());
+    }
+
+    #[test]
+    fn disconnected_pairs() {
+        // two chains with no path between them, and a node on its own
+        let mut dag = Dag::<TestNode>::new();
+        dag.add_edge(TestNode(1), TestNode(2));
+        dag.add_edge(TestNode(3), TestNode(4));
+        dag.add_node(TestNode(5));
+
+        let analysis = dag.analyze().unwrap();
+        let unordered = |(a, b): (TestNode, TestNode)| (a.min(b), a.max(b));
+        let mut pairs: Vec<_> = analysis.disconnected().map(unordered).collect();
+        pairs.sort();
+        let expected = [
+            (1, 3),
+            (1, 4),
+            (1, 5),
+            (2, 3),
+            (2, 4),
+            (2, 5),
+            (3, 5),
+            (4, 5),
+        ]
+        .map(|(a, b)| (TestNode(a), TestNode(b)));
+        assert_eq!(pairs, expected);
+        // every pair is either connected or disconnected
+        assert_eq!(analysis.connected().len() + pairs.len(), 5 * 4 / 2);
+
+        assert_eq!(DagAnalysis::<TestNode>::default().disconnected().count(), 0);
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
